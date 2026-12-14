@@ -455,6 +455,16 @@ fn a_multi_term_echo_dump_is_stripped_and_short_dictation_survives() {
 }
 
 #[test]
+fn only_nano_on_metal_skips_word_alignment_for_text() {
+    use crate::transcription::artifacts::{COHERE_2_ARTIFACT, COHERE_2_NANO_ARTIFACT};
+
+    let nano = &COHERE_2_NANO_ARTIFACT.variant;
+    assert!(skip_text_alignment("metal", nano));
+    assert!(!skip_text_alignment("cpu", nano));
+    assert!(!skip_text_alignment("metal", &COHERE_2_ARTIFACT.variant));
+}
+
+#[test]
 fn gpu_sessions_bound_decoder_threads_and_cpu_sessions_keep_library_default() {
     use transcribe_cpp::DeviceType;
     assert_eq!(session_options(DeviceType::Gpu).n_threads, 1);

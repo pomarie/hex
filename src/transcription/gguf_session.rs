@@ -102,6 +102,10 @@ fn session_options(device_type: transcribe_cpp::DeviceType) -> transcribe_cpp::S
     }
 }
 
+fn skip_text_alignment(device: &str, variant: &str) -> bool {
+    device == "metal" && variant == super::artifacts::COHERE_2_NANO_ARTIFACT.variant
+}
+
 /// Why one whole-clip run happens.
 #[derive(Clone, Copy)]
 enum RunKind {
@@ -212,6 +216,7 @@ pub(crate) struct OfflineGgufSession {
     /// The file's architecture, read once: Whisper trims its near-silent
     /// edges before a run.
     architecture: String,
+    skip_text_alignment: bool,
     /// What this model streams with, and the tuning it was probed for. Its
     /// tuning stays unset until a probe ran past this session's gates.
     streaming: StreamCache,
@@ -241,7 +246,9 @@ impl OfflineGgufSession {
     }
 
     pub(crate) fn new(model: transcribe_cpp::Model) -> transcribe_cpp::Result<Self> {
-        let options = session_options(model.device()?.device_type);
+        let device = model.device()?;
+        let options = session_options(device.device_type);
+        let skip_text_alignment = skip_text_alignment(&device.kind, &model.variant());
         let session = model.session_with(&options)?;
         let vocabulary = VocabularySlot::of(&model);
         let architecture = model.arch();
@@ -255,6 +262,7 @@ impl OfflineGgufSession {
             last_run: None,
             vocabulary,
             architecture,
+            skip_text_alignment,
             streaming: StreamCache::default(),
             stream_menus: None,
             stream_menus_read: false,
@@ -713,13 +721,19 @@ impl OfflineGgufSession {
         options: &transcribe_cpp::RunOptions,
         max_audio_samples: Option<usize>,
     ) -> Result<Heard> {
+        // Nano runs an extra alignment pass for word times. Keep the segment
+        // boundaries for cleanup and leave timed requests on the original options.
+        let mut options = Cow::Borrowed(options);
+        if self.skip_text_alignment && options.timestamps == transcribe_cpp::TimestampKind::Word {
+            options.to_mut().timestamps = transcribe_cpp::TimestampKind::Segment;
+        }
         let (audio, _) = self.whisper_audio(samples);
         let samples = audio.as_ref();
         let Some(max_samples) =
             max_audio_samples.filter(|&max_samples| samples.len() > max_samples)
         else {
             return self
-                .run(samples, options)
+                .run(samples, &options)
                 .map(|transcript| Heard::new(transcript.text, transcript.language))
                 .wrap_err("transcription failed");
         };
@@ -739,7 +753,9 @@ impl OfflineGgufSession {
             }
             let mut chunk = samples.to_vec();
             crate::dictation::pad_for_parakeet(&mut chunk);
-            let transcript = self.run(&chunk, options).wrap_err("transcription failed")?;
+            let transcript = self
+                .run(&chunk, &options)
+                .wrap_err("transcription failed")?;
             let text = transcript.text.trim();
             if !text.is_empty() {
                 output.push(text.to_string());

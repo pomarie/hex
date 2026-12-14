@@ -1519,6 +1519,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires HEX_COHERE_NANO_MODEL pointing to the Nano GGUF"]
+    fn nano_text_and_timed_runs_share_the_same_model() {
+        let path = PathBuf::from(std::env::var_os("HEX_COHERE_NANO_MODEL").expect("model path"));
+        let selection = TranscriptionSelection {
+            model: TranscriptionModelId::CohereTranscribe2Nano,
+            language: crate::transcription::models::AUTO_LANGUAGE.into(),
+        };
+        let mut model = Parakeet::load_from(&path, false, Some(&selection)).unwrap();
+        let (samples, rate) = crate::audio::voice_filter::read_wav_mono_f32(
+            "tests/fixtures/vocabulary/audio/distractor-01.wav".as_ref(),
+        )
+        .unwrap();
+        assert_eq!(rate, 16_000);
+        model.transcribe(&samples).unwrap();
+        let start = Instant::now();
+        let heard = model.transcribe_with_language(&samples).unwrap();
+        let text_time = start.elapsed();
+        let start = Instant::now();
+        let timed = model.transcribe_timed(&samples).unwrap();
+        eprintln!("Nano text {text_time:?}, timed {:?}", start.elapsed());
+        assert_eq!(heard.language.as_deref(), Some("en"));
+        assert_eq!(heard.text, timed.text);
+        assert!(timed.words.iter().any(|word| word.end_ms > word.start_ms));
+    }
+
+    #[test]
     #[ignore = "requires HEX_COHERE_MODEL and HEX_COHERE_FIXTURES synthetic audio"]
     fn cohere_long_form_keeps_all_sections_with_and_without_pauses() {
         let model_path = PathBuf::from(std::env::var_os("HEX_COHERE_MODEL").expect("model path"));
