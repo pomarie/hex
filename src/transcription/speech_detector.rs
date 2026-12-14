@@ -72,7 +72,7 @@ pub(crate) fn detect_speech(samples: &[f32]) -> SpeechDetection {
     }
     #[cfg(not(test))]
     {
-        let Some(segments) = heard(samples) else {
+        let Some(segments) = with_detector(|s| segments(s, samples)) else {
             return SpeechDetection::Unavailable;
         };
         bounds(
@@ -95,7 +95,7 @@ pub(crate) fn contains_speech(samples: &[f32]) -> Option<bool> {
     }
     #[cfg(not(test))]
     {
-        heard(samples).map(|segments| !segments.is_empty())
+        with_detector(|s| detect(s, samples))
     }
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn speech_bounds(samples: &[f32]) -> Option<Range<usize>> {
     }
     #[cfg(not(test))]
     {
-        let segments = heard(samples)?;
+        let segments = with_detector(|s| segments(s, samples))?;
         bounds(
             segments
                 .iter()
@@ -188,13 +188,13 @@ pub(crate) fn edge_bounds(len: usize, bounds: Range<usize>, margin: usize) -> Ra
     start..end.max(start)
 }
 
-/// The detector's segments, or `None` when it is unavailable or failed.
+/// A detector result, or `None` when it is unavailable or failed.
 #[cfg(not(test))]
-fn heard(samples: &[f32]) -> Option<Vec<VadSegment>> {
+fn with_detector<T>(run: impl FnOnce(&mut VadSession) -> Result<T>) -> Option<T> {
     let mut state = lock_state();
     let session = loaded_session(&mut state)?;
-    match segments(session, samples) {
-        Ok(segments) => Some(segments),
+    match run(session) {
+        Ok(value) => Some(value),
         Err(error) => {
             if !RUN_FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(%error, "speech detection failed");
@@ -288,11 +288,51 @@ fn load(path: &Path) -> Result<VadSession> {
     Ok(model.vad_session()?)
 }
 
-/// Whether one run hears speech, for the ignored tests that load the real
-/// detector.
-#[cfg(test)]
+/// A boolean caller can stop at the first certain positive. Never rule
+/// speech out from a prefix or use it to choose which samples to transcribe.
 fn detect(session: &mut VadSession, samples: &[f32]) -> Result<bool> {
+    if confirms_speech(session, samples) {
+        return Ok(true);
+    }
     Ok(!segments(session, samples)?.is_empty())
+}
+
+fn confirms_speech(session: &mut VadSession, samples: &[f32]) -> bool {
+    // Leave short clips and invalid inputs to the normal run.
+    if samples.len() < 32_000 || !samples.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    // CPU Silero scores complete frames identically offline and in a stream.
+    // Blocks below 16 frames avoid spinning up a worker pool. Bound a miss
+    // to 1.44 s of audio, including any pre-roll, then run the original gate.
+    session.stream_reset();
+    let (blocks, _) = samples.as_chunks::<{ 15 * 512 }>();
+    let probabilities = blocks
+        .iter()
+        .take(3)
+        .map_while(|block| session.stream_feed(block).ok())
+        .flat_map(|result| result.probs);
+    let confirmed = sustained_speech(probabilities);
+    session.stream_reset();
+    confirmed
+}
+
+/// Silero can retract an unfinished segment at the end of a prefix.
+/// Consecutive 32 ms frames above threshold have no pending silence
+/// and must already exceed the segmenter's strict duration cutoff.
+fn sustained_speech(probabilities: impl IntoIterator<Item = f32>) -> bool {
+    let mut duration_ms = 0;
+    for probability in probabilities {
+        if f64::from(probability) >= THRESHOLD {
+            duration_ms += 32;
+            if duration_ms > MIN_SPEECH_MS {
+                return true;
+            }
+        } else {
+            duration_ms = 0;
+        }
+    }
+    false
 }
 
 fn segments(session: &mut VadSession, samples: &[f32]) -> Result<Vec<VadSegment>> {
@@ -356,6 +396,16 @@ impl Drop for BoundsOverrideGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_confirmation_requires_more_than_the_minimum_without_a_gap() {
+        let voice = THRESHOLD as f32;
+        assert!(!sustained_speech([voice; 5]));
+        assert!(!sustained_speech([
+            voice, voice, voice, 0.1, voice, voice, voice
+        ]));
+        assert!(sustained_speech([voice; 6]));
+    }
 
     #[test]
     fn override_decides_and_restores() {
@@ -463,7 +513,16 @@ mod tests {
     #[ignore = "requires HEX_VAD_MODEL and HEX_VAD_SPEECH_WAV (16 kHz mono float speech)"]
     fn real_detector_hears_speech() {
         let mut session = load(Path::new(&std::env::var("HEX_VAD_MODEL").unwrap())).unwrap();
-        assert!(detect(&mut session, &clip("HEX_VAD_SPEECH_WAV")).unwrap());
+        let speech = clip("HEX_VAD_SPEECH_WAV");
+        assert!(detect(&mut session, &speech).unwrap());
+        let mut delayed = vec![0.0; 32_000];
+        delayed.extend_from_slice(&speech);
+        assert!(!confirms_speech(&mut session, &delayed));
+        assert!(detect(&mut session, &delayed).unwrap());
+        assert!(!detect(&mut session, &[0.0; 32_000]).unwrap());
+        let mut invalid = speech;
+        invalid.push(f32::NAN);
+        assert!(detect(&mut session, &invalid).is_err());
     }
 
     #[test]
